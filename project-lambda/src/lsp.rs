@@ -1,9 +1,8 @@
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, AsyncReadExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::runtime::Handle;
 use crate::lsp_types;
-use gtk4::glib;
 
 /// The main client struct
 #[derive(Clone)]
