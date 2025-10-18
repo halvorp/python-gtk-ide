@@ -1,7 +1,9 @@
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::runtime::Handle;
+use crate::lsp_types;
+use gtk4::glib;
 
 /// The main client struct
 #[derive(Clone)]
@@ -12,8 +14,10 @@ pub struct LspClient {
 
 impl LspClient {
     /// Spawns the pyright language server and starts the client
-    pub fn new(rt: &Handle) -> Self {
+    pub fn new(rt: &Handle, diag_sender: mpsc::Sender<lsp_types::PublishDiagnosticsParams>) -> Self {
         let (to_server_tx, mut to_server_rx) = mpsc::channel::<String>(10);
+
+        let init_tx = to_server_tx.clone();
 
         // Spawn the main task onto the tokio runtime
         rt.spawn(async move {
@@ -42,11 +46,25 @@ impl LspClient {
                 }
             });
 
+            // --- SEND INITIALIZE MESSAGE ---
+            let root_dir = std::env::current_dir().unwrap();
+            let root_uri = format!("file://{}", root_dir.to_string_lossy());
+
+            let init_payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "capabilities": {}
+                }
+            });
+
+            init_tx.send(init_payload.to_string()).await.expect("Failed to send initialize");
+
             // 3. Start the "read" task (on the current task)
             // This task reads from the LSP's stdout
-            let mut reader = BufReader::new(stdout);
-            let mut buffer = String::new();
-
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut content_length = 0;
@@ -73,11 +91,15 @@ impl LspClient {
                     reader.read_exact(&mut body_buffer).await.unwrap();
                     let body = String::from_utf8(body_buffer).unwrap();
 
-                    // For now, just print the message from the server
-                    println!("LSP Message: {}", body);
+                    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
 
-                    // TODO: Deserialize and handle the message on the GTK thread
-                    // glib::MainContext::default().spawn_local( ... );
+                    if let Some(method) = value.get("method") {
+                        if method == "textDocument/publishDiagnostics" {
+                            if let Ok(params) = serde_json::from_value(value["params"].clone()) {
+                                diag_sender.send(params).await.unwrap();
+                            }
+                        }
+                    }
                 }
             }
         });

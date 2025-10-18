@@ -1,20 +1,24 @@
 mod lsp;
+mod lsp_types;
 use gtk4 as gtk;
 use libadwaita as adw;
 use sourceview5 as sv;
 use std::fs;
+use std::rc::Rc;
+use std::cell::RefCell;
 use vte4 as vte;
 use gtk4::glib;
 use gtk4::gio;
 
 use adw::prelude::*;
 use gtk::prelude::*;
-use gtk::{Application, Button, CellRendererText, FileChooserAction, FileChooserDialog, Label, Notebook, ResponseType, ScrolledWindow, TreeStore, TreeView, TreeViewColumn};
+use gtk::{Application, Button, CellRendererText, FileChooserAction, FileChooserDialog, Label, Notebook, ResponseType, ScrolledWindow, TreeStore, TreeView, TreeViewColumn, TextView};
 use adw::{ApplicationWindow, HeaderBar};
 use sv::{prelude::*, Buffer, LanguageManager, View};
 use vte::{prelude::*, Terminal, PtyFlags};
 use glib::SpawnFlags;
 use lsp::LspClient;
+use tokio::sync::mpsc;
 
 const APP_ID: &str = "com.github.jules.project-lambda";
 
@@ -119,7 +123,8 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
 
     let lang_manager = LanguageManager::default();
 
-    let lsp_client = LspClient::new(rt);
+    let (diag_tx, mut diag_rx) = mpsc::channel::<lsp_types::PublishDiagnosticsParams>(10);
+    let lsp_client = LspClient::new(rt, diag_tx);
 
     let notebook_clone = notebook.clone();
     let lang_manager_clone = lang_manager.clone();
@@ -134,6 +139,8 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
             let content = fs::read_to_string(file_path).unwrap_or_default();
             let filename = file_path.file_name().unwrap().to_str().unwrap();
 
+            let version = Rc::new(RefCell::new(1_u32));
+
             let buffer = Buffer::new(None);
             if let Some(lang) = lang_manager_clone.language("python") {
                 buffer.set_language(Some(&lang));
@@ -146,14 +153,40 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
                 "method": "textDocument/didOpen",
                 "params": {
                     "textDocument": {
-                        "uri": file_uri,
+                        "uri": file_uri.clone(),
                         "languageId": "python",
-                        "version": 1,
+                        "version": *version.borrow(),
                         "text": content
                     }
                 }
             });
             lsp_client_clone.send_message(did_open_payload.to_string());
+
+            let lsp_client_clone_2 = lsp_client_clone.clone();
+            let file_uri_clone = file_uri.clone();
+            let version_clone = version.clone();
+
+            buffer.connect_changed(move |buf| {
+                *version_clone.borrow_mut() += 1;
+
+                let (start, end) = buf.bounds();
+                let text = buf.text(&start, &end, false);
+
+                let did_change_payload = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didChange",
+                    "params": {
+                        "textDocument": {
+                            "uri": file_uri_clone,
+                            "version": *version_clone.borrow()
+                        },
+                        "contentChanges": [
+                            { "text": &*text }
+                        ]
+                    }
+                });
+                lsp_client_clone_2.send_message(did_change_payload.to_string());
+            });
 
             let source_view = View::builder()
                 .monospace(true)
@@ -215,11 +248,50 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
         .child(&terminal)
         .build();
 
+    // Problems Tab
+    let problems_view = TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .build();
+
+    let problems_buffer = problems_view.buffer();
+
+    glib::MainContext::default().spawn_local(async move {
+        while let Some(params) = diag_rx.recv().await {
+            problems_buffer.set_text("");
+            for diag in params.diagnostics {
+                let msg = format!(
+                    "L{}:{} - {}\n",
+                    diag.range.start.line + 1,
+                    diag.range.start.character + 1,
+                    diag.message
+                );
+                problems_buffer.insert_at_cursor(&msg);
+            }
+        }
+    });
+
+    let scrolled_problems = ScrolledWindow::builder()
+        .child(&problems_view)
+        .build();
+
+    // Bottom Notebook for Terminal/Problems
+    let bottom_notebook = Notebook::builder()
+        .scrollable(true)
+        .build();
+
+    let terminal_label = Label::new(Some("Terminal"));
+    bottom_notebook.append_page(&scrolled_terminal, Some(&terminal_label));
+
+    let problems_label = Label::new(Some("Problems"));
+    bottom_notebook.append_page(&scrolled_problems, Some(&problems_label));
+
     // Right Pane
     let right_pane = gtk::Paned::builder()
         .orientation(gtk::Orientation::Vertical)
         .start_child(&notebook)
-        .end_child(&scrolled_terminal)
+        .end_child(&bottom_notebook)
         .position(450)
         .build();
 
