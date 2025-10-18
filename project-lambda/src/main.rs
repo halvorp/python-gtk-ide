@@ -1,3 +1,4 @@
+mod lsp;
 use gtk4 as gtk;
 use libadwaita as adw;
 use sourceview5 as sv;
@@ -13,12 +14,20 @@ use adw::{ApplicationWindow, HeaderBar};
 use sv::{prelude::*, Buffer, LanguageManager, View};
 use vte::{prelude::*, Terminal, PtyFlags};
 use glib::SpawnFlags;
+use lsp::LspClient;
 
 const APP_ID: &str = "com.github.jules.project-lambda";
 
 fn main() {
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
+
     let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_ui);
+
+    let rt_handle = rt.handle().clone();
+    app.connect_activate(move |app| {
+        build_ui(app, &rt_handle);
+    });
+
     app.run();
 }
 
@@ -43,7 +52,7 @@ fn populate_file_tree(tree_store: &TreeStore, path: &std::path::Path, parent: Op
     }
 }
 
-fn build_ui(app: &Application) {
+fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
     let window = ApplicationWindow::builder()
         .application(app)
         .default_width(1024)
@@ -110,8 +119,11 @@ fn build_ui(app: &Application) {
 
     let lang_manager = LanguageManager::default();
 
+    let lsp_client = LspClient::new(rt);
+
     let notebook_clone = notebook.clone();
     let lang_manager_clone = lang_manager.clone();
+    let lsp_client_clone = lsp_client.clone();
     file_tree.connect_row_activated(move |tree_view, tree_path, _column| {
         let model = tree_view.model().unwrap();
         let iter = model.iter(tree_path).unwrap();
@@ -127,6 +139,21 @@ fn build_ui(app: &Application) {
                 buffer.set_language(Some(&lang));
             }
             buffer.set_text(&content);
+
+            let file_uri = format!("file://{}", file_path.to_string_lossy());
+            let did_open_payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": file_uri,
+                        "languageId": "python",
+                        "version": 1,
+                        "text": content
+                    }
+                }
+            });
+            lsp_client_clone.send_message(did_open_payload.to_string());
 
             let source_view = View::builder()
                 .monospace(true)
