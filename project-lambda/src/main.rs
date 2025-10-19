@@ -1,5 +1,7 @@
 mod lsp;
 mod lsp_types;
+mod completion_provider;
+use completion_provider::SimpleCompletionProvider;
 use gtk4 as gtk;
 use libadwaita as adw;
 use sourceview5 as sv;
@@ -16,6 +18,8 @@ use gtk::{Application, Button, CellRendererText, FileChooserAction, FileChooserD
 use adw::{ApplicationWindow, HeaderBar};
 use sv::{prelude::*, Buffer, LanguageManager, View};
 use vte::{prelude::*, Terminal, PtyFlags};
+use glib::subclass::prelude::*;
+use sv::subclass::prelude::*;
 use glib::SpawnFlags;
 use lsp::LspClient;
 use tokio::sync::mpsc;
@@ -23,6 +27,7 @@ use reqwest::Client;
 use tokio::process::Command;
 
 const APP_ID: &str = "com.github.jules.project-lambda";
+
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
@@ -131,7 +136,9 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
     let lang_manager = LanguageManager::default();
 
     let (diag_tx, mut diag_rx) = mpsc::channel::<lsp_types::PublishDiagnosticsParams>(10);
-    let lsp_client = LspClient::new(rt, diag_tx);
+    let (comp_tx, mut comp_rx) = mpsc::channel::<Vec<lsp_types::CompletionItem>>(10);
+    let lsp_client = LspClient::new(rt, diag_tx, comp_tx);
+    let completion_provider = SimpleCompletionProvider::new();
 
     let open_files = Rc::new(RefCell::new(
         HashMap::<sv::Buffer, std::path::PathBuf>::new()
@@ -190,7 +197,7 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
                                 "method": "textDocument/didChange",
                                 "params": {
                                     "textDocument": {
-                                        "uri": file_uri_clone,
+                                        "uri": file_uri_clone.clone(),
                                         "version": *version_clone.borrow()
                                     },
                                     "contentChanges": [
@@ -199,6 +206,22 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
                                 }
                             });
                             lsp_client_clone_2.send_message(did_change_payload.to_string());
+
+                            let cursor_mark = buf.get_insert();
+                            let cursor_iter = buf.iter_at_mark(&cursor_mark);
+                            let completion_payload = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "textDocument/completion",
+                                "params": {
+                                    "textDocument": { "uri": file_uri_clone.clone() },
+                                    "position": {
+                                        "line": cursor_iter.line(),
+                                        "character": cursor_iter.line_offset()
+                                    }
+                                }
+                            });
+                            lsp_client_clone_2.send_message(completion_payload.to_string());
                         });
 
                         let source_view = View::builder()
@@ -221,6 +244,24 @@ fn build_ui(app: &Application, rt: &tokio::runtime::Handle) {
                         let tab_label = Label::new(Some(filename));
                         let page_num = notebook_clone.append_page(&scrolled_editor, Some(&tab_label));
                         notebook_clone.set_current_page(Some(page_num));
+
+                        let completion = source_view.completion();
+                        completion.add_provider(&completion_provider);
+                    }
+                }
+            }
+        }
+    });
+
+    let completion_provider_clone = completion_provider.clone();
+    let notebook_clone_for_completion = notebook.clone();
+    glib::MainContext::default().spawn_local(async move {
+        while let Some(items) = comp_rx.recv().await {
+            completion_provider_clone.set_proposals(&items);
+            if let Some(page_num) = notebook_clone_for_completion.current_page() {
+                if let Some(scrolled_win) = notebook_clone_for_completion.nth_page(Some(page_num)) {
+                    if let Some(source_view) = scrolled_win.child().and_then(|w| w.downcast::<sv::View>()) {
+                        source_view.completion().show();
                     }
                 }
             }

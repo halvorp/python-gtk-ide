@@ -13,7 +13,7 @@ pub struct LspClient {
 
 impl LspClient {
     /// Spawns the pyright language server and starts the client
-    pub fn new(rt: &Handle, diag_sender: mpsc::Sender<lsp_types::PublishDiagnosticsParams>) -> Self {
+    pub fn new(rt: &Handle, diag_sender: mpsc::Sender<lsp_types::PublishDiagnosticsParams>, comp_sender: mpsc::Sender<Vec<lsp_types::CompletionItem>>) -> Self {
         let (to_server_tx, mut to_server_rx) = mpsc::channel::<String>(10);
 
         let init_tx = to_server_tx.clone();
@@ -96,6 +96,13 @@ impl LspClient {
                         if method == "textDocument/publishDiagnostics" {
                             if let Ok(params) = serde_json::from_value(value["params"].clone()) {
                                 diag_sender.send(params).await.unwrap();
+                            }
+                        }
+                    } else if let Some(id) = value.get("id") {
+                        // Assume ID 2 is for completions (a real app would track IDs)
+                        if id.as_i64() == Some(2) {
+                            if let Ok(result) = serde_json::from_value(value["result"].clone()) {
+                                comp_sender.send(result).await.unwrap();
                             }
                         }
                     }
